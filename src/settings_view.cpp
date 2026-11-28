@@ -17,6 +17,7 @@
 #include "settings_sprite.h"    // settings_custom_plate()/settings_custom_overlay() — the editor's baked background / CRT+glass
 #include "settings_text.h"      // settings_text::draw_item() — the wheel's glow-capable text, shared by every list
 #include "theme_style.h"
+#include "alarm_clock.h"  // Settings > Alarm
 #include "theme_font.h"   // per-theme fonts, with the compiled font as fallback        // per-theme wheel geometry/colors/highlight/default-selection — the runtime half of custom_settings.h's macros
 
 // Shared with main.cpp.
@@ -69,6 +70,8 @@ extern void host_wx_units_set(int mode);
 // that button's callback did.
 extern float host_get_range_km();
 extern void  host_set_range_km(float km);
+extern void  host_alarm_sound(int pct);    // one play of the wake-up tune (alarm_clock.h)
+extern void  host_alarm_silence();
 
 namespace {
     // MODE_LOCATION is a 4-item menu (current / search / recent / back); MODE_RECENT is
@@ -76,15 +79,17 @@ namespace {
     enum Mode { MODE_MENU, MODE_DISPLAY, MODE_BRIGHT, MODE_LOCATION, MODE_RECENT, MODE_SEARCH, MODE_SOUND, MODE_VOLUME, MODE_ABOUT,
                 MODE_WIFI_LIST, MODE_WIFI_PASSWORD, MODE_WIFI_STATUS, MODE_RESET_CONFIRM, MODE_UNITS, MODE_CHIME_SELECT,
                 MODE_THEME_SELECT, MODE_THEME_NOTICE, MODE_DESIGN_SELECT, MODE_DESIGN_NOTICE, MODE_RANGE,
-                MODE_FIRSTBOOT, MODE_FIRSTBOOT_PHONE, MODE_NO_SDCARD };
+                MODE_FIRSTBOOT, MODE_FIRSTBOOT_PHONE, MODE_NO_SDCARD, MODE_ALARM };
 
     // --- main settings menu ---
     // ITEM_RANGE was added when touch (and with it the on-screen zoom button) was
     // removed. Inserting mid-list shifts the numeric meaning of a theme's saved
     // "default selection", so an older theme may now open Settings on a neighbouring
     // item. Cosmetic only, and DEFAULT_SEL below still clamps anything out of range.
-    enum { ITEM_DISPLAY = 0, ITEM_LOCATION, ITEM_SOUND, ITEM_UNITS, ITEM_RANGE, ITEM_WIFI, ITEM_DESIGN, ITEM_ABOUT, ITEM_RESET, ITEM_BACK, ITEM_COUNT };
-    const char *ITEM_LABELS[ITEM_COUNT] = { "Display", "Location", "Sound", "Units", "Range", "WiFi", "Theme", "About", "Reset", "Back" };
+    // ITEM_ALARM goes first: on this Orb it is the setting that gets changed most. Like
+    // ITEM_RANGE before it, inserting shifts a theme's saved default selection by one row.
+    enum { ITEM_ALARM = 0, ITEM_DISPLAY, ITEM_LOCATION, ITEM_SOUND, ITEM_UNITS, ITEM_RANGE, ITEM_WIFI, ITEM_DESIGN, ITEM_ABOUT, ITEM_RESET, ITEM_BACK, ITEM_COUNT };
+    const char *ITEM_LABELS[ITEM_COUNT] = { "Alarm", "Display", "Location", "Sound", "Units", "Range", "WiFi", "Theme", "About", "Reset", "Back" };
     // A Launch Kit push's "Default selection" (was editor-preview-only; now baked
     // in) — which item the main menu opens on, both at first boot and every time
     // the app switcher hands control back to Settings. Out-of-range (a stale
@@ -195,7 +200,7 @@ namespace {
     // Which level the one slider page is adjusting. Three sliders that look identical and
     // behave identically do not want three pages: the page is the control, and this is what
     // it is pointed at.
-    enum VolTarget { VOL_MASTER = 0, VOL_TICK, VOL_CHIME };
+    enum VolTarget { VOL_MASTER = 0, VOL_TICK, VOL_CHIME, VOL_ALARM };
     int s_volTarget = VOL_MASTER;
 
     constexpr int VOL_STEP = 10;
@@ -208,6 +213,13 @@ namespace {
     // flash and only Westminster existed; the moment themes started carrying chimes, a card
     // with nine of them would have written "Back" past the end of s_chimeSelItems.
     constexpr int CHIME_UI_MAX = theme_select::MAX_THEMES + 4;
+
+    // --- alarm submenu (alarm_clock.h) ---
+    // Pushing Time starts editing it: turning then moves it ALARM_STEP_MIN minutes a click,
+    // and another push is done. Everything else is a push to cycle or toggle, like Sound.
+    enum { ALM_ON = 0, ALM_TIME, ALM_DAYS, ALM_VOL, ALM_TEST, ALM_BACK, ALM_COUNT };
+    constexpr int ALARM_STEP_MIN = 5;
+    bool s_alarmEditing = false;
 
     // --- location submenu ---
     enum { LM_CURRENT = 0, LM_SEARCH, LM_RECENT, LM_BACK, LM_COUNT };
@@ -251,6 +263,7 @@ namespace {
     int  s_bri   = 200;
     int  s_lmSel = 0;          // location-menu selection
     int  s_sndSel = 0;         // sound-menu selection
+    int  s_almSel = 0;         // alarm-menu selection
     int  s_chimeSel = 0;       // chime-picker selection (0..count-1 = a chime, count = Back)
     int  s_unitsSel = 0;       // units-menu selection
     int  s_rangeSel = 0;       // range-menu selection
@@ -352,6 +365,10 @@ namespace {
     lv_obj_t *s_sndPage = nullptr;   // sound menu
     lv_obj_t *s_sndHl   = nullptr;
     lv_obj_t *s_sndItems[SND_COUNT] = { nullptr };
+    lv_obj_t *s_almPage = nullptr;   // alarm menu
+    lv_obj_t *s_almHl   = nullptr;
+    lv_obj_t *s_almItems[ALM_COUNT] = { nullptr };
+    lv_obj_t *s_almHint = nullptr;
     lv_obj_t *s_unitsPage = nullptr;   // units menu
     lv_obj_t *s_unitsHl   = nullptr;
     lv_obj_t *s_unitsItems[UNIT_COUNT] = { nullptr };
@@ -728,6 +745,26 @@ namespace {
         wheel_layout(s_sndItems, SND_COUNT, s_sndSel, s_sndHl);
     }
 
+    void refresh_alarm() {
+        const alarm_clock::Settings &a = alarm_clock::settings();
+        char b[40], t[16];
+        snprintf(b, sizeof(b), "Alarm   %s", a.enabled ? "ON" : "OFF");
+        lv_label_set_text(s_almItems[ALM_ON], b);
+        alarm_clock::formatTime(a.hour, a.minute, t, sizeof(t));
+        if (s_alarmEditing) snprintf(b, sizeof(b), "< %s >", t);
+        else                snprintf(b, sizeof(b), "Time   %s", t);
+        lv_label_set_text(s_almItems[ALM_TIME], b);
+        snprintf(b, sizeof(b), "Days   %s", alarm_clock::daysLabel(a.days));
+        lv_label_set_text(s_almItems[ALM_DAYS], b);
+        snprintf(b, sizeof(b), "Volume   %d%%", a.volume);
+        lv_label_set_text(s_almItems[ALM_VOL], b);
+        lv_label_set_text(s_almItems[ALM_TEST], "Test alarm");
+        lv_label_set_text(s_almItems[ALM_BACK], "Back");
+        if (s_almHint) lv_label_set_text(s_almHint, s_alarmEditing ? "turn to set the time, push when done"
+                                                                   : "push to change");
+        wheel_layout(s_almItems, ALM_COUNT, s_almSel, s_almHl);
+    }
+
     // Chime picker: turning previews each chime live (host_chime_preview), pressing
     // confirms it (host_chime_set) and returns to Sound. Sized for CHIME_UI_MAX chimes
     // though only one ("Westminster") exists today.
@@ -829,7 +866,8 @@ namespace {
         else            snprintf(buf, sizeof(buf), "%d%%", s_vol);
         lv_label_set_text(s_volPct, buf);
         if (s_volTitle) lv_label_set_text(s_volTitle,
-            s_volTarget == VOL_TICK ? "Tick level" : s_volTarget == VOL_CHIME ? "Chime level" : "Volume");
+            s_volTarget == VOL_TICK ? "Tick level" : s_volTarget == VOL_CHIME ? "Chime level"
+          : s_volTarget == VOL_ALARM ? "Alarm volume" : "Volume");
     }
 
     void refresh_locmenu() {
@@ -1004,6 +1042,8 @@ namespace {
         lv_obj_add_flag(s_recPage, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_srchPage, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_sndPage, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_almPage, LV_OBJ_FLAG_HIDDEN);
+        s_alarmEditing = false;
         lv_obj_add_flag(s_chimeSelPage, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_unitsPage, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_rangePage, LV_OBJ_FLAG_HIDDEN);
@@ -1031,6 +1071,7 @@ namespace {
         else if (m == MODE_LOCATION) { lv_obj_clear_flag(s_lmPage, LV_OBJ_FLAG_HIDDEN);  refresh_locmenu(); }
         else if (m == MODE_RECENT)   { lv_obj_clear_flag(s_recPage, LV_OBJ_FLAG_HIDDEN); refresh_recent(); }
         else if (m == MODE_SOUND)    { lv_obj_clear_flag(s_sndPage, LV_OBJ_FLAG_HIDDEN); refresh_sound(); }
+        else if (m == MODE_ALARM)    { lv_obj_clear_flag(s_almPage, LV_OBJ_FLAG_HIDDEN); refresh_alarm(); }
         else if (m == MODE_CHIME_SELECT) { lv_obj_clear_flag(s_chimeSelPage, LV_OBJ_FLAG_HIDDEN); refresh_chimeSelect(); }
         else if (m == MODE_UNITS)    { lv_obj_clear_flag(s_unitsPage, LV_OBJ_FLAG_HIDDEN); refresh_units(); }
         else if (m == MODE_RANGE)    { lv_obj_clear_flag(s_rangePage, LV_OBJ_FLAG_HIDDEN); refresh_range(); }
@@ -1320,6 +1361,19 @@ void settingsview::onTurn(int delta) {
         if (s_sndSel < 0) s_sndSel = 0;
         if (s_sndSel >= SND_COUNT) s_sndSel = SND_COUNT - 1;
         refresh_sound();
+    } else if (s_mode == MODE_ALARM) {
+        if (s_alarmEditing) {
+            const alarm_clock::Settings &a = alarm_clock::settings();
+            int mins = a.hour * 60 + a.minute;
+            mins -= mins % ALARM_STEP_MIN;                  // land on the grid
+            mins = ((mins + delta * ALARM_STEP_MIN) % 1440 + 1440) % 1440;
+            alarm_clock::setTime(mins / 60, mins % 60);
+        } else {
+            s_almSel += step;
+            if (s_almSel < 0) s_almSel = 0;
+            if (s_almSel >= ALM_COUNT) s_almSel = ALM_COUNT - 1;
+        }
+        refresh_alarm();
     } else if (s_mode == MODE_CHIME_SELECT) {
         const int total = chime_item_count();
         s_chimeSel += step;
@@ -1346,6 +1400,7 @@ void settingsview::onTurn(int delta) {
         // cost nothing.
         if (s_volTarget == VOL_TICK)       host_set_tick_volume(s_vol, false);
         else if (s_volTarget == VOL_CHIME) host_set_chime_volume(s_vol, false);
+        else if (s_volTarget == VOL_ALARM) { if (s_vol < 10) s_vol = 10; }   // saved on the push; never silent
         else                               host_set_volume(s_vol, false);
         refresh_vol();
     } else if (s_mode == MODE_WIFI_LIST) {
@@ -1471,6 +1526,7 @@ void settingsview::onPress() {
         if (s_sel == ITEM_DISPLAY) { s_dspSel = 0; show_page(MODE_DISPLAY); }
         else if (s_sel == ITEM_LOCATION) { s_lmSel = 0; show_page(MODE_LOCATION); }
         else if (s_sel == ITEM_SOUND) { s_sndSel = 0; show_page(MODE_SOUND); }
+        else if (s_sel == ITEM_ALARM) { s_almSel = 0; show_page(MODE_ALARM); }
         else if (s_sel == ITEM_UNITS) { s_unitsSel = 0; show_page(MODE_UNITS); }
         else if (s_sel == ITEM_RANGE) { s_rangeSel = 0; show_page(MODE_RANGE); }
         else if (s_sel == ITEM_WIFI) { diag::log("wifi: enter (open list)"); start_wifi_scan(); show_page(MODE_WIFI_LIST); }
@@ -1593,6 +1649,28 @@ void settingsview::onPress() {
             app_shell::setCaptured(false);
             app_shell::openSwitcher();
         }
+    } else if (s_mode == MODE_ALARM) {
+        const alarm_clock::Settings &a = alarm_clock::settings();
+        if (s_almSel == ALM_ON) {
+            alarm_clock::setEnabled(!a.enabled);
+            refresh_alarm();
+        } else if (s_almSel == ALM_TIME) {
+            s_alarmEditing = !s_alarmEditing;
+            // Setting a time is asking for the alarm, so finishing the edit switches it on.
+            if (!s_alarmEditing && !a.enabled) alarm_clock::setEnabled(true);
+            refresh_alarm();
+        } else if (s_almSel == ALM_DAYS) {
+            alarm_clock::setDays((a.days + 1) % alarm_clock::DAYS_COUNT);
+            refresh_alarm();
+        } else if (s_almSel == ALM_VOL) {
+            s_volTarget = VOL_ALARM; s_vol = a.volume;
+            show_page(MODE_VOLUME);
+        } else if (s_almSel == ALM_TEST) {
+            alarm_clock::test();   // the real page and knob controls; this menu is still here after
+        } else {                                        // Back -> exit Settings to the app switcher
+            app_shell::setCaptured(false);
+            app_shell::openSwitcher();
+        }
     } else if (s_mode == MODE_CHIME_SELECT) {
         if (s_chimeSel < host_chime_count()) host_chime_set(s_chimeSel);   // Back leaves it unchanged
         app_shell::setCaptured(false);      // back always exits to the switcher, not one level up
@@ -1622,6 +1700,7 @@ void settingsview::onPress() {
     } else if (s_mode == MODE_VOLUME) {
         if (s_volTarget == VOL_TICK)       host_set_tick_volume(s_vol, true);
         else if (s_volTarget == VOL_CHIME) host_set_chime_volume(s_vol, true);
+        else if (s_volTarget == VOL_ALARM) { alarm_clock::setVolume(s_vol); host_alarm_sound(s_vol); }
         else                             { host_set_volume(s_vol, true); host_sound_preview_beep(); }
         app_shell::setCaptured(false);      // back always exits to the switcher, not one level up
         app_shell::openSwitcher();
@@ -2137,6 +2216,32 @@ void settingsview::init() {
     lv_obj_set_style_text_font(designNoticeMsg, &lv_font_montserrat_20, 0);
     lv_obj_center(designNoticeMsg);
 
+    // --- alarm menu page (alarm_clock.h) ---
+    s_almPage = lv_obj_create(s_screen);
+    lv_obj_remove_style_all(s_almPage);
+    lv_obj_set_size(s_almPage, SCREEN_W, SCREEN_H); lv_obj_center(s_almPage);
+    lv_obj_clear_flag(s_almPage, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *almtitle = lv_label_create(s_almPage);
+    lv_label_set_text(almtitle, "Alarm");
+    lv_obj_set_style_text_color(almtitle, C_DIM, 0);
+    lv_obj_set_style_text_font(almtitle, &lv_font_montserrat_16, 0);
+    lv_obj_align(almtitle, LV_ALIGN_CENTER, 0, -122);
+    reg_hint(almtitle);
+    s_almHl = lv_obj_create(s_almPage);
+    style_highlight(s_almHl);
+    for (int i = 0; i < ALM_COUNT; ++i) {
+        s_almItems[i] = lv_label_create(s_almPage);
+        lv_label_set_text(s_almItems[i], "");
+        // Font, opacity, position: wheel_layout(), called from refresh_alarm().
+    }
+    // Not a reg_hint: this one changes while editing the time, and that is the moment it is
+    // most needed, themed or not.
+    s_almHint = lv_label_create(s_almPage);
+    lv_label_set_text(s_almHint, "push to change");
+    lv_obj_set_style_text_color(s_almHint, C_GREY, 0);
+    lv_obj_set_style_text_font(s_almHint, &lv_font_montserrat_14, 0);
+    lv_obj_align(s_almHint, LV_ALIGN_CENTER, 0, 150);
+
     // --- range menu page (Flight Tracker display range cycle / Back) ---
     s_rangePage = lv_obj_create(s_screen);
     lv_obj_remove_style_all(s_rangePage);
@@ -2477,6 +2582,10 @@ void settingsview::destroy() {
     s_resetPage = nullptr;
     s_sndHl = nullptr;
     s_sndPage = nullptr;
+    s_almHl = nullptr;
+    s_almPage = nullptr;
+    s_almHint = nullptr;
+    memset(s_almItems, 0, sizeof(s_almItems));
     s_srchPage = nullptr;
     s_srchText = nullptr;
     s_themeNoticePage = nullptr;

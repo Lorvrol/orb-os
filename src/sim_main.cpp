@@ -44,6 +44,8 @@
 #include "custom_boot_target.h"  // CUSTOM_BOOT_TARGET — set by whichever Launch Kit push (clock/splash/radar) ran last
 #include "custom_apps.h"         // CUSTOM_APP_* — which apps a theme flash includes in the menu
 #include "custom_radar.h"        // CUSTOM_HAS_RADAR — a Launch Kit push changes the Flight Tracker knob's behavior
+#include <time.h>
+#include "alarm_clock.h"    // the wake-up alarm, and --alarmshot
 #include "knob.h"           // consumed-input API (implemented by sim_knob.cpp on native)
 #include "sim_knob.h"       // inject SDL events into the knob:: backend
 #include "input_router.h"   // shared knob->app_shell routing (same as the device)
@@ -185,6 +187,13 @@ const char *host_chime_name(int) { return "Westminster"; }
 int  host_chime_index() { return 0; }
 void host_chime_set(int) {}
 void host_chime_preview(int) {}
+// The alarm on the desktop: kept in memory, and silent (the simulator has no speaker path).
+static alarm_clock::Settings s_simAlarm;
+void host_alarm_load(alarm_clock::Settings *out) { *out = s_simAlarm; }
+void host_alarm_save(const alarm_clock::Settings &a) { s_simAlarm = a; }
+void host_alarm_sound(int pct) { printf("[sim] alarm tune at %d%%\n", pct); }
+void host_alarm_silence() {}
+void host_alarm_wake() {}
 void host_wifi_scan_start() {}
 // A plausible scan, so --wifishot can photograph the network list with something in it.
 // Deliberately includes a name too long for the dial: truncation is a layout decision and a
@@ -819,6 +828,9 @@ int main(int argc, char **argv) {
     // it appears there because rows more than a quarter turn away were CLAMPED onto the top
     // of the dial instead of being dropped, so five of them drew on the same pixel.
     const char *setShot    = (argc >= 3 && strcmp(argv[1], "--settingsshot") == 0) ? argv[2] : NULL;
+    // --alarmshot <prefix>: Settings > Alarm, editing the time, then the alarm page itself
+    // ringing, half way through a hold-to-stop, stopped, and snoozed.
+    const char *alarmShot  = (argc >= 3 && strcmp(argv[1], "--alarmshot") == 0) ? argv[2] : NULL;
     // --newsshot is headless but drives the KNOB, so it needs the full app lineup that only
     // interactive mode registers. It is the one capture that walks the shell rather than
     // putting a single screen up directly.
@@ -1867,11 +1879,20 @@ int main(int argc, char **argv) {
         last = now;
         if (interactive) {                       // drive the app shell through the SAME path as the device
             simknob::tick(now);
-            if (knob::takeLongPress()) sim_restart();   // real 8s hold -> same as the RESTART button
+            if (knob::takeLongPress() && !alarm_clock::ownsHold()) sim_restart();   // real 8s hold -> same as the RESTART button
             int32_t kd = knob::takeDelta();
             bool pressed = knob::takePress();
             input_router::dispatch((int)kd, pressed);
             input_router::tick();
+            static Uint32 lastAlarmCheck = 0;
+            if (now - lastAlarmCheck >= 1000) {
+                lastAlarmCheck = now;
+                time_t tt = time(NULL);
+                struct tm lt;
+                localtime_r(&tt, &lt);
+                alarm_clock::tick(lt);
+            }
+            alarm_clock::update();
             poll_updating_overlay(now);
         }
         if (now - lastData >= 1000) {       // simulate a 1 Hz ADS-B poll
@@ -2275,6 +2296,77 @@ int main(int argc, char **argv) {
             } else if (setStep == 4 && now - setAt > 800) {
                 char path[300]; snprintf(path, sizeof(path), "%s-themes.bmp", setShot);
                 sim_save_frame(path);
+                run = false;
+            }
+        }
+
+        static int almStep = 0;
+        static Uint32 almAt = 0;
+        if (alarmShot) {
+            char path[300];
+            auto shoot = [&](const char *what) {
+                lv_timer_handler(); lv_refr_now(NULL);
+                snprintf(path, sizeof(path), "%s-%s.bmp", alarmShot, what);
+                sim_save_frame(path);
+            };
+            if (almStep == 0 && now - start > 2500) {
+                app_shell::selectApp(app_shell::APP_SETTINGS);
+                almStep = 1; almAt = now;
+            } else if (almStep == 1 && now - almAt > 1200) {
+                for (int q = 0; q < 12; ++q) input_router::dispatch(-1, false);   // top row: Alarm
+                almStep = 2; almAt = now;
+            } else if (almStep == 2 && now - almAt > 600) {
+                input_router::dispatch(0, true);                                  // open Alarm
+                almStep = 3; almAt = now;
+            } else if (almStep == 3 && now - almAt > 600) {
+                shoot("1-menu");
+                input_router::dispatch(1, false);                                 // to Time
+                almStep = 4; almAt = now;
+            } else if (almStep == 4 && now - almAt > 400) {
+                input_router::dispatch(0, true);                                  // edit it
+                almStep = 5; almAt = now;
+            } else if (almStep == 5 && now - almAt > 400) {
+                input_router::dispatch(-6, false);                                // 30 min earlier
+                almStep = 6; almAt = now;
+            } else if (almStep == 6 && now - almAt > 400) {
+                shoot("2-edit-time");
+                input_router::dispatch(0, true);                                  // done
+                almStep = 7; almAt = now;
+            } else if (almStep == 7 && now - almAt > 400) {
+                shoot("3-menu-set");
+                alarm_clock::test();
+                almStep = 8; almAt = now;
+            } else if (almStep == 8 && now - almAt > 1500) {
+                shoot("4-ringing");
+                input_router::dispatch(5, false);                                 // turning does nothing
+                almStep = 9; almAt = now;
+            } else if (almStep == 9 && now - almAt > 300) {
+                printf("[alarmshot] after turning: ringing=%d\n", alarm_clock::ringing());
+                simknob::injectPress(true, now);                                  // start a hold
+                almStep = 10; almAt = now;
+            } else if (almStep == 10 && now - almAt > 1000) {
+                shoot("5-holding");
+                almStep = 11; almAt = now;
+            } else if (almStep == 11 && now - almAt > 1300) {
+                printf("[alarmshot] after a 2.3 s hold: ringing=%d ownsHold=%d\n",
+                       alarm_clock::ringing(), alarm_clock::ownsHold());
+                shoot("6-stopped");
+                simknob::injectPress(false, now);
+                almStep = 12; almAt = now;
+            } else if (almStep == 12 && now - almAt > 3500) {
+                printf("[alarmshot] note gone: active=%d\n", alarm_clock::active());
+                alarm_clock::test();
+                almStep = 13; almAt = now;
+            } else if (almStep == 13 && now - almAt > 800) {
+                simknob::injectPress(true, now);                                  // a quick press...
+                almStep = 14; almAt = now;
+            } else if (almStep == 14 && now - almAt > 150) {
+                simknob::injectPress(false, now);                                 // ...and release
+                almStep = 15; almAt = now;
+            } else if (almStep == 15 && now - almAt > 400) {
+                printf("[alarmshot] after a press: ringing=%d snoozing=%d\n",
+                       alarm_clock::ringing(), alarm_clock::snoozing());
+                shoot("7-snoozed");
                 run = false;
             }
         }

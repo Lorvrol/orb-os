@@ -8,6 +8,7 @@
 #endif
 #include "app_shell.h"
 #include "knob.h"
+#include "alarm_clock.h"
 
 // What the knob does, in one place, shared by the device (main.cpp) and the simulator
 // (sim_main.cpp) so "it behaved right in the sim" means "it behaves right on the Orb".
@@ -74,6 +75,15 @@ void input_router::tick() {
 }
 
 void input_router::dispatch(int delta, bool pressed) {
+    // The wake-up alarm outranks everything, the update notice included: when it is up, the
+    // knob is its and only its (press to snooze, hold to stop), and no rock or turn reaches
+    // the app underneath. Rocks that happen meanwhile are consumed so one does not fire the
+    // moment the alarm page goes away.
+    if (alarm_clock::active()) {
+        (void)take_rock();
+        alarm_clock::handleInput(delta, pressed);
+        return;
+    }
     // The "Ready" notice owns the knob until it is acknowledged, and ANY input clears it:
     // a turn either way or a press. It used to demand a press specifically, which made a
     // notice that exists to say "the knob is yours again" the one screen where most of the

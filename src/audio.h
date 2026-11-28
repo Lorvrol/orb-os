@@ -35,6 +35,13 @@ void audio_play(AudioCue cue);      // non-blocking: signals the playback task
 // dripping tap. See audio_set_tick_level.
 void audio_play_pcm(const uint8_t *pcm, size_t bytes, bool ignoreMute = false, int trimPct = 100);
 
+// The wake-up alarm (alarm_clock.h). Plays a caller-owned buffer in the same format as
+// audio_play_pcm, at `pct` of full scale, ignoring BOTH mute and the device volume, and
+// interrupting whatever is playing. The buffer must outlive the playback.
+void audio_play_alarm(const uint8_t *pcm, size_t bytes, int pct);
+// Stop whatever is playing, at its next chunk.
+void audio_stop();
+
 // How loud the clock's tick and the hourly chime are, each against the device volume, 0..100.
 // Zero is off.
 //
