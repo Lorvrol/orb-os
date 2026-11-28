@@ -34,6 +34,17 @@ Every one of them is dressed by a **theme**: a folder of baked artwork and JSON 
 
 The firmware refuses a design its own build cannot render, rather than installing it and quietly drawing something else. `THEME_CAPS` in [`src/theme_style.h`](src/theme_style.h) is the ledger of what each level added, and Orb Studio holds the matching table.
 
+## Wake-up alarm
+
+This fork adds an alarm clock, made to be used by a child.
+
+- **Set it** on the Orb under **Settings → Alarm** (on/off, time, days, volume, and a test button), or from a phone at `http://theorb.local/alarm`. Push **Time** to edit it, turn to move it five minutes a click, and push again when done. Setting a time switches the alarm on.
+- **When it rings**, a "Good morning!" sunrise page covers whatever screen is up and a bell tune plays, starting gentle and reaching the chosen volume after a minute. It ignores mute and the main volume.
+- **Press** the knob to snooze for 9 minutes. **Hold** it for 2 seconds to turn the alarm off for the day: a ring round the edge fills while you hold. Turning the knob does nothing, so it can't be knocked off by accident. If nobody touches it, it stops after 10 minutes.
+- The snooze length, the auto-stop time and 12- or 24-hour display are in `src/config.h` (`ALARM_*`). The code is in `src/alarm_clock.*`.
+
+The alarm keeps time from the internet and the board's clock chip. After a power cut it needs WiFi to get the time back before it can ring.
+
 ## Hardware
 
 Waveshare **ESP32-S3-Touch-AMOLED-1.75**: ESP32-S3R8 (8 MB PSRAM, 16 MB flash), **CO5300** AMOLED over QSPI, **CST9217** touch, **QMI8658** IMU, **PCF85063** RTC, **AXP2101** PMIC, **ES8311** audio + speaker, microSD. All pins are in [`src/config.h`](src/config.h), taken from the board definition rather than guessed.

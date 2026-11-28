@@ -7,7 +7,7 @@
 // "1.4.2", said "up to date", and left an Orb missing everything in that list. THEME_CAPS
 // exists because this stopped moving; it covers theme settings and nothing else, so a new
 // command or a deleted screen is invisible to it. Move this too.
-#define FW_VERSION "2.18.01"   // shown on the web config page + Stats screen
+#define FW_VERSION "2.18.01-alarm.1"   // shown on the web config page + Stats screen
 // Edit pins below: replace every -1 with the value from the Waveshare factory demo
 // (see docs/HARDWARE.md and docs/SETUP.md). Do NOT guess them.
 
@@ -34,6 +34,14 @@
 // at 34 for the same reason; Studio hides the controls behind its own flag rather than the
 // device pretending it never understood them.
 #define APPS_LAUNCH_ONE 1
+
+// ---------- Wake-up alarm (alarm_clock.h) ----------
+// How long one press of the knob snoozes it, and how long it rings with nobody touching it
+// before it gives up by itself. ALARM_12H picks "7:00 AM" over "07:00" on the alarm page
+// and in Settings > Alarm.
+#define ALARM_SNOOZE_MIN     9
+#define ALARM_AUTO_STOP_MIN  10
+#define ALARM_12H            1
 
 // ---------- Home location ----------
 // A PLACEHOLDER, and deliberately not a place. The device has exactly two location inputs

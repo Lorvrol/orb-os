@@ -206,10 +206,12 @@ static size_t gen_beep(int16_t *buf, size_t cap, float freq, int ms, float amp) 
 // by scaling each chunk into the existing tone scratch buffer before writing it. Assumes
 // the source is already at the playback format (16kHz/16-bit/stereo) — see
 // chime_westminster.h's comment for how it was prepared.
-static void play_pcm(const uint8_t *data, size_t bytes) {
+static void play_pcm(const uint8_t *data, size_t bytes, float gainOverride = -1.0f) {
     if (!s_buf || !data || bytes < 2) return;
     const uint32_t myGen = s_gen;
-    const float g = (s_vol / 100.0f) * s_trimGain;
+    // The alarm passes its own gain: it is set on its own and must not be quietened by the
+    // device volume, which somebody may have turned right down for the flight tracker.
+    const float g = gainOverride >= 0.0f ? gainOverride : (s_vol / 100.0f) * s_trimGain;
     const int16_t *src = (const int16_t *)data;
     const size_t totalSamples = bytes / 2;
     size_t i = 0;
@@ -269,7 +271,10 @@ static void play_cue(int cue) {
     const uint32_t myGen = s_gen;
     // Preview (4) and self-test (2) both ignore mute — they're a deliberate "let me hear
     // it" action from the Settings menu, not an automatic notification.
-    if (!s_ok || !s_buf || (s_muted && cue != 2 && cue != 4 && cue != 7 && cue != 9) || s_vol <= 0) return;
+    // Cue 10 is the wake-up alarm. It ignores mute AND the device volume: an alarm that a
+    // muted Orb keeps silent is not an alarm.
+    if (!s_ok || !s_buf) return;
+    if (cue != 10 && ((s_muted && cue != 2 && cue != 4 && cue != 7 && cue != 9) || s_vol <= 0)) return;
     int16_t *buf = s_buf;
     const float amp = (s_vol / 100.0f) * 17000.0f;
     digitalWrite(PIN_AUDIO_PA, HIGH);              // enable speaker amp
@@ -297,6 +302,12 @@ static void play_cue(int cue) {
         play_pcm(CHIMES[idx].pcm, CHIMES[idx].bytes);
     } else if (cue == 8 || cue == 9) {              // streamed from the card, never preloaded
         play_file(s_filePath, cue == 8);
+    } else if (cue == 10) {                         // the wake-up alarm's tune, at its own level
+        if (s_pcm && s_pcmLen >= 2) {
+            s_playingPcm = s_pcm;
+            play_pcm(s_pcm, s_pcmLen, s_trimGain);
+            s_playingPcm = nullptr;
+        }
     } else if (cue == 6 || cue == 7) {              // a theme's own sound, from the SD card
         if (s_pcm && s_pcmLen >= 2) {
             s_playingPcm = s_pcm;
@@ -423,6 +434,20 @@ void audio_play_pcm(const uint8_t *pcm, size_t bytes, bool ignoreMute, int trimP
     s_cue = ignoreMute ? 7 : 6;
     ++s_gen;
     if (s_sem) xSemaphoreGive(s_sem);
+}
+
+void audio_play_alarm(const uint8_t *pcm, size_t bytes, int pct) {
+    if (!s_ok || !pcm || bytes < 2) return;
+    const float t = (pct < 0 ? 0 : (pct > 100 ? 100 : pct)) / 100.0f;
+    s_trimGain = t * t;   // squared, like every other level here (see audio_play_pcm)
+    s_pcm = pcm; s_pcmLen = bytes;
+    s_cue = 10;
+    ++s_gen;              // interrupts anything playing, the hourly chime included
+    if (s_sem) xSemaphoreGive(s_sem);
+}
+
+void audio_stop() {
+    ++s_gen;              // whatever is playing gives up at its next chunk
 }
 
 void audio_selftest() {   // ~2 s continuous tone, ignores mute, PA held on

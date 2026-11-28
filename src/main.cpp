@@ -40,6 +40,7 @@
 #include "wind_notice.h"   // ...and the panel that asks for it
 #include "theme_audio.h"   // sounds a theme brings with it: wind.pcm, chime.pcm
 #include "chime_library.h" // every chime on the device, from flash and from every theme
+#include "alarm_clock.h"   // the wake-up alarm: Settings > Alarm, the /alarm page, the ringing page
 #include "display.h"                  // M0: CO5300 + LVGL bring-up
 #include "lv_psram_alloc.h"           // [lvmem]: what the LVGL allocator holds, and where
 #include "imu_qmi8658.h"             // face-down sleep
@@ -935,7 +936,7 @@ static void build_hold_warning() {
 static void update_hold_warning() {
     if (!g_holdWarning) return;
     const uint32_t held = knob::heldMs();
-    if (held < HOLD_WARNING_START_MS) {
+    if (held < HOLD_WARNING_START_MS || alarm_clock::ownsHold()) {
         lv_obj_add_flag(g_holdWarning, LV_OBJ_FLAG_HIDDEN);
         return;
     }
@@ -1228,6 +1229,80 @@ const char *host_chime_name(int i) { return chime_library::name(i); }
 int  host_chime_index()            { return chime_library::selected(); }
 void host_chime_set(int i)         { chime_library::select(i); }
 void host_chime_preview(int i)     { if (audio_present()) chime_library::preview(i); }
+
+// ---- the wake-up alarm (alarm_clock.h) ----
+// Saved under its own keys in the same namespace as everything else.
+void host_alarm_load(alarm_clock::Settings *out) {
+    Preferences p; p.begin("capsuleradar", true);
+    out->enabled = p.getBool("alarmOn", false);
+    out->hour    = p.getInt("alarmH", 7);
+    out->minute  = p.getInt("alarmM", 0);
+    out->days    = p.getInt("alarmDays", 0);
+    out->volume  = p.getInt("alarmVol", 70);
+    p.end();
+}
+void host_alarm_save(const alarm_clock::Settings &s) {
+    Preferences p; p.begin("capsuleradar", false);
+    p.putBool("alarmOn", s.enabled);
+    p.putInt("alarmH", s.hour);
+    p.putInt("alarmM", s.minute);
+    p.putInt("alarmDays", s.days);
+    p.putInt("alarmVol", s.volume);
+    p.end();
+}
+
+// The tune: a bright rising arpeggio and a little answer, synthesised once into PSRAM in
+// the speaker's own format (16 kHz, 16-bit, stereo) and kept for the life of the device.
+// Bell-like rather than beepy (a sine plus a quieter octave, struck and left to ring), so it
+// wakes a child up without sounding like a smoke alarm.
+static const uint8_t *alarm_tune(size_t *bytesOut) {
+    static int16_t *s_tune = nullptr;
+    static size_t   s_tuneBytes = 0;
+    if (!s_tune) {
+        struct Note { float hz; int ms; };
+        static const Note NOTES[] = {
+            { 523.25f, 170 }, { 659.25f, 170 }, { 783.99f, 170 }, { 1046.5f, 340 },   // C E G C'
+            { 783.99f, 170 }, { 1046.5f, 520 },                                        // G C'
+        };
+        constexpr int SRATE = 16000;
+        size_t frames = 0;
+        for (const Note &n : NOTES) frames += (size_t)SRATE * n.ms / 1000;
+        s_tuneBytes = frames * 2 * sizeof(int16_t);
+        s_tune = (int16_t *)heap_caps_malloc(s_tuneBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_tune) { s_tuneBytes = 0; return nullptr; }
+        size_t at = 0;
+        for (const Note &n : NOTES) {
+            const size_t len = (size_t)SRATE * n.ms / 1000;
+            for (size_t i = 0; i < len; ++i) {
+                const float t = (float)i / SRATE;
+                const float attack = i < 80 ? i / 80.0f : 1.0f;            // 5 ms, no click
+                const float decay  = expf(-t * 5.5f);
+                const float tail   = (len - i) < 160 ? (len - i) / 160.0f : 1.0f;
+                const float w = sinf(2.0f * (float)M_PI * n.hz * t)
+                              + 0.35f * sinf(4.0f * (float)M_PI * n.hz * t);
+                const int16_t v = (int16_t)(w / 1.35f * attack * decay * tail * 26000.0f);
+                s_tune[at * 2] = v;
+                s_tune[at * 2 + 1] = v;
+                ++at;
+            }
+        }
+    }
+    *bytesOut = s_tuneBytes;
+    return (const uint8_t *)s_tune;
+}
+void host_alarm_sound(int pct) {
+    if (!audio_present()) return;
+    size_t n = 0;
+    const uint8_t *pcm = alarm_tune(&n);
+    if (pcm) audio_play_alarm(pcm, n, pct);
+}
+void host_alarm_silence() { if (audio_present()) audio_stop(); }
+void host_alarm_wake() {
+    display::noteActivity();
+    g_idle = false;
+    g_asleep = false;   // face-down or not, the alarm has to be seen
+    applyBrightness();
+}
 
 void host_recents_add(const char *name, double lat, double lon);   // defined below
 
@@ -1723,6 +1798,7 @@ static const char ROOT_HEAD[] PROGMEM =
 static const char ROOT_TAIL[] PROGMEM =
     "</dl></div>"
     "<div class=card>"
+    "<a class=b href='/alarm'>Wake-up alarm</a>"
     "<a class=b href='/install'>Install a theme file</a>"
     // Upstream 2.16.64 guarded this link: with no OTA partition the page it points at
     // 404s, so advertising it is a lie. Preserved here because this function moved into a
@@ -1738,6 +1814,69 @@ static const char ROOT_TAIL[] PROGMEM =
     "designed in Orb Studio and installed from there over the cable, or as a file through the "
     "link above.</small>"
     "</body></html>";
+
+// The wake-up alarm from a phone: the same five things Settings > Alarm sets with the knob.
+// GET shows the form; POST saves it (and "test" rings it now, to check the volume).
+static void handleAlarm() {
+    if (g_web.method() == HTTP_POST) {
+        alarm_clock::setEnabled(g_web.hasArg("on"));
+        if (g_web.hasArg("time")) {
+            const String t = g_web.arg("time");          // "HH:MM" from <input type=time>
+            const int colon = t.indexOf(':');
+            if (colon > 0) alarm_clock::setTime(t.substring(0, colon).toInt(), t.substring(colon + 1).toInt());
+        }
+        if (g_web.hasArg("days")) alarm_clock::setDays(constrain((int)g_web.arg("days").toInt(), 0, alarm_clock::DAYS_COUNT - 1));
+        if (g_web.hasArg("vol"))  alarm_clock::setVolume(constrain((int)g_web.arg("vol").toInt(), 0, 100));
+        if (g_web.hasArg("test")) alarm_clock::test();
+        g_web.sendHeader("Location", "/alarm?saved=1");
+        g_web.send(303, "text/plain", "saved");
+        return;
+    }
+    const alarm_clock::Settings &a = alarm_clock::settings();
+    char when[16];
+    alarm_clock::formatTime(a.hour, a.minute, when, sizeof(when));
+    String html;
+    html.reserve(2600);
+    html += F("<!DOCTYPE html><html><head><meta charset=utf-8>"
+              "<meta name=viewport content='width=device-width,initial-scale=1'>"
+              "<title>Wake-up alarm</title><style>"
+              "body{background:#f5f5f4;color:#2a2622;font-family:system-ui,-apple-system,sans-serif;margin:0 auto;padding:28px 20px;max-width:520px}"
+              "h1{font-size:26px;margin:0 0 4px}.sub{color:#7a7570;margin:0 0 22px}"
+              ".card{background:#fff;border:1px solid #e0e0df;border-radius:14px;padding:16px 18px;margin-bottom:14px}"
+              "label{display:block;margin:12px 0 6px;font-weight:500}"
+              "input,select{font-size:17px;padding:8px;border:1px solid #d0d0cf;border-radius:8px;width:100%;box-sizing:border-box}"
+              "input[type=checkbox]{width:auto;transform:scale(1.4);margin-right:10px}"
+              "button{font-size:16px;padding:12px 16px;border-radius:10px;border:1px solid #a65e3f;background:#a65e3f;color:#fff;margin:14px 8px 0 0}"
+              "button.alt{background:#fff;color:#a65e3f}.ok{color:#2f7d32}a{color:#a65e3f}"
+              "</style></head><body><h1>Wake-up alarm</h1>");
+    html += "<p class=sub>";
+    html += a.enabled ? "Set for " : "Off. Last set for ";
+    html += when;
+    html += ", ";
+    html += alarm_clock::daysLabel(a.days);
+    html += "</p>";
+    if (g_web.hasArg("saved")) html += F("<p class=ok>Saved.</p>");
+    char buf[220];
+    snprintf(buf, sizeof(buf),
+             "<form method=post action=/alarm class=card>"
+             "<label><input type=checkbox name=on%s>Alarm on</label>"
+             "<label>Time</label><input type=time name=time value='%02d:%02d' required>",
+             a.enabled ? " checked" : "", a.hour, a.minute);
+    html += buf;
+    html += F("<label>Days</label><select name=days>");
+    for (int d = 0; d < alarm_clock::DAYS_COUNT; ++d) {
+        snprintf(buf, sizeof(buf), "<option value=%d%s>%s</option>", d, d == a.days ? " selected" : "", alarm_clock::daysLabel(d));
+        html += buf;
+    }
+    snprintf(buf, sizeof(buf),
+             "</select><label>Volume <span id=v>%d</span>%%</label>"
+             "<input type=range name=vol min=10 max=100 step=10 value=%d oninput=\"v.textContent=this.value\">",
+             a.volume, a.volume);
+    html += buf;
+    html += F("<button>Save</button><button class=alt name=test value=1>Save and test it now</button>"
+              "</form><p><a href='/'>Back</a></p></body></html>");
+    g_web.send(200, "text/html", html);
+}
 
 static void handleRoot() {
     // CONTENT_LENGTH_UNKNOWN puts the reply in chunked transfer encoding, which is what
@@ -3027,6 +3166,7 @@ void setup() {
     rtc_seed_clock();                   // offline clock/date from the PCF85063
     clock_wind::begin();            // the stored wind, before any screen asks about it
     chime_library::begin();         // every chime on the card, and which one was chosen
+    alarm_clock::begin();           // the saved wake-up alarm
     if (audio_begin()) {                // ES8311 alert pings (no-op if codec absent)
         audio_set_volume(g_volume);
         audio_set_muted(g_muted);
@@ -3571,6 +3711,7 @@ void setup() {
     g_web.on("/bright", handleBright);
     g_web.on("/vol", handleVol);
     g_web.on("/alerts", handleAlerts);
+    g_web.on("/alarm", handleAlarm);
     g_web.on("/idle", handleIdle);
     g_web.on("/sweep", handleSweep);
     g_web.on("/airports", handleAirports);
@@ -3644,7 +3785,9 @@ void loop() {
     // own. Returns immediately unless the wind screen is up.
     wind_notice::animate();
     update_hold_warning();          // countdown while the button is held (see build_hold_warning)
-    if (knob::takeLongPress()) {    // held ~8 s -> manual recovery reboot
+    // Not when the hold started on the alarm page: a child who keeps holding the knob after
+    // the alarm has gone off should not restart the Orb.
+    if (knob::takeLongPress() && !alarm_clock::ownsHold()) {    // held ~8 s -> manual recovery reboot
         Serial.println("[main] knob long-press -> reboot");
         diag::log("knob long-press -> reboot (app %s)", app_shell::name());
         delay(50);
@@ -3667,6 +3810,17 @@ void loop() {
         input_router::dispatch((int)kd, pressed);           // same 3-mode routing the sim uses
     }
     input_router::tick();                                    // a settling rock, resolved without new input
+    {
+        // The wake-up alarm. Checked once a second for its minute; updated every pass so the
+        // hold-to-stop ring follows the knob smoothly.
+        static uint32_t lastAlarmCheck = 0;
+        if (millis() - lastAlarmCheck >= 1000) {
+            lastAlarmCheck = millis();
+            struct tm at;
+            if (orb_local_time(&at)) alarm_clock::tick(at);
+        }
+        alarm_clock::update();
+    }
 
     lpT[1] = micros();
     display::loop();                // drive LVGL (render dirty areas + run timers)
@@ -3953,7 +4107,8 @@ void loop() {
                 // A limitation, deliberately taken, rather than a lock hoping to be enough.
                 const bool onClock = !app_shell::browsing()
                                   && app_shell::index() == app_shell::APP_CLOCK;
-                if (g_soundChime && onClock && audio_present()) chime_library::playSelected();
+                // And never over the alarm, which has a tune of its own to play.
+                if (g_soundChime && onClock && !alarm_clock::active() && audio_present()) chime_library::playSelected();
             }
         }
         const bool wifiUp = (WiFi.status() == WL_CONNECTED);
